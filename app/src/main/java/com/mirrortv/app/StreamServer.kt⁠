@@ -1,0 +1,74 @@
+
+package com.mirrortv.app
+
+import java.io.Closeable
+import java.io.OutputStream
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.atomic.AtomicBoolean
+
+class StreamServer(
+    private val port: Int = 8080
+) : Closeable {
+
+    private val running = AtomicBoolean(false)
+    private var serverSocket: ServerSocket? = null
+    private var client: Socket? = null
+    private var output: OutputStream? = null
+
+    @Synchronized
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+
+        Thread {
+            try {
+                serverSocket = ServerSocket(port)
+
+                while (running.get()) {
+                    val socket = serverSocket!!.accept()
+
+                    synchronized(this) {
+                        client?.close()
+                        client = socket
+                        output = socket.getOutputStream()
+                    }
+                }
+            } catch (_: Exception) {
+                close()
+            }
+        }.start()
+    }
+
+    @Synchronized
+    fun send(data: ByteArray) {
+        if (!running.get()) return
+
+        try {
+            output?.write(data)
+            output?.flush()
+        } catch (_: Exception) {
+            client?.close()
+            client = null
+            output = null
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        running.set(false)
+
+        try {
+            client?.close()
+        } catch (_: Exception) {
+        }
+
+        try {
+            serverSocket?.close()
+        } catch (_: Exception) {
+        }
+
+        client = null
+        output = null
+        serverSocket = null
+    }
+}
