@@ -6,10 +6,17 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import android.graphics.PixelFormat
+import android.widget.Toast
 
 class MirroringService : Service() {
 
@@ -24,6 +31,7 @@ class MirroringService : Service() {
     }
 
     private var projection: MediaProjection? = null
+    private var virtualDisplay: VirtualDisplay? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -41,27 +49,34 @@ class MirroringService : Service() {
             return START_NOT_STICKY
         }
 
-        startForeground(
-            NOTIFICATION_ID,
-            createNotification()
-        )
+        val notification = createNotification()
+
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
 
         val resultCode = intent?.getIntExtra(
             EXTRA_RESULT_CODE,
             0
         ) ?: 0
 
+        @Suppress("DEPRECATION")
         val resultData = if (Build.VERSION.SDK_INT >= 33) {
             intent?.getParcelableExtra(
                 EXTRA_RESULT_DATA,
                 Intent::class.java
             )
         } else {
-            @Suppress("DEPRECATION")
             intent?.getParcelableExtra(EXTRA_RESULT_DATA)
         }
 
-        if (resultData == null || resultCode == 0) {
+        if (resultCode != RESULT_OK_VALUE || resultData == null) {
             stopMirroring()
             return START_NOT_STICKY
         }
@@ -76,14 +91,76 @@ class MirroringService : Service() {
                 resultData
             )
 
-            // تم الحصول على إذن التقاط الشاشة.
-            // لم تتم إضافة عملية البث إلى الرسيفر بعد.
+            projection?.registerCallback(
+                object : MediaProjection.Callback() {
+                    override fun onStop() {
+                        stopMirroring()
+                    }
+                },
+                android.os.Handler(mainLooper)
+            )
 
-        } catch (_: Exception) {
+            startScreenCapture()
+
+        } catch (e: Exception) {
+            Toast.makeText(
+                this,
+                "تعذر تشغيل التقاط الشاشة",
+                Toast.LENGTH_LONG
+            ).show()
+
             stopMirroring()
         }
 
         return START_NOT_STICKY
+    }
+
+    private fun startScreenCapture() {
+        val metrics = DisplayMetrics()
+
+        @Suppress("DEPRECATION")
+        val windowManager = getSystemService(
+            WINDOW_SERVICE
+        ) as WindowManager
+
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(metrics)
+
+        val width = metrics.widthPixels
+        val height = metrics.heightPixels
+        val density = metrics.densityDpi
+
+        val imageReader = android.media.ImageReader.newInstance(
+            width,
+            height,
+            PixelFormat.RGBA_8888,
+            2
+        )
+
+        virtualDisplay = projection?.createVirtualDisplay(
+            "MirrorTVScreen",
+            width,
+            height,
+            density,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader.surface,
+            null,
+            null
+        )
+
+        if (virtualDisplay == null) {
+            stopMirroring()
+            return
+        }
+
+        Toast.makeText(
+            this,
+            "تم تشغيل التقاط الشاشة",
+            Toast.LENGTH_SHORT
+        ).show()
+
+        // هذه المرحلة تلتقط الشاشة محلياً فقط.
+        // سيضاف ترميز الفيديو والبث إلى الرسيفر لاحقاً.
     }
 
     private fun createNotificationChannel() {
@@ -94,11 +171,9 @@ class MirroringService : Service() {
                 NotificationManager.IMPORTANCE_LOW
             )
 
-            val manager = getSystemService(
+            getSystemService(
                 NotificationManager::class.java
-            )
-
-            manager.createNotificationChannel(channel)
+            ).createNotificationChannel(channel)
         }
     }
 
@@ -106,31 +181,44 @@ class MirroringService : Service() {
         return if (Build.VERSION.SDK_INT >= 26) {
             Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("Mirror TV")
-                .setContentText("خدمة التقاط الشاشة")
+                .setContentText("التقاط شاشة الهاتف")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setOngoing(true)
                 .build()
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
                 .setContentTitle("Mirror TV")
-                .setContentText("خدمة التقاط الشاشة")
+                .setContentText("التقاط شاشة الهاتف")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .build()
         }
     }
 
     private fun stopMirroring() {
+        virtualDisplay?.release()
+        virtualDisplay = null
+
         projection?.stop()
         projection = null
+
         stopForeground(true)
         stopSelf()
     }
 
     override fun onDestroy() {
+        virtualDisplay?.release()
+        virtualDisplay = null
+
         projection?.stop()
         projection = null
+
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private companion object {
+        const val RESULT_OK_VALUE = -1
+    }
 }
