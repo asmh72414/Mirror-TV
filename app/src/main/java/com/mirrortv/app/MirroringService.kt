@@ -1,4 +1,3 @@
-
 package com.mirrortv.app
 
 import android.app.Notification
@@ -7,10 +6,8 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
-import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -33,7 +30,11 @@ class MirroringService : Service() {
 
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
-    private var imageReader: ImageReader? = null
+    private var encoder: VideoEncoder? = null
+    private var streamServer: StreamServer? = null
+    private var muxer: MpegTsMuxer? = null
+
+    private var stopping = false
 
     override fun onCreate() {
         super.onCreate()
@@ -51,17 +52,11 @@ class MirroringService : Service() {
             return START_NOT_STICKY
         }
 
-        val notification = createNotification()
-
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        if (projection != null) {
+            return START_NOT_STICKY
         }
+
+        startForegroundServiceNotification()
 
         val resultCode = intent?.getIntExtra(
             EXTRA_RESULT_CODE,
@@ -111,6 +106,23 @@ class MirroringService : Service() {
         return START_NOT_STICKY
     }
 
+    private fun startForegroundServiceNotification() {
+        val notification = createNotification()
+
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            )
+        } else {
+            startForeground(
+                NOTIFICATION_ID,
+                notification
+            )
+        }
+    }
+
     private fun startScreenCapture() {
         val metrics = DisplayMetrics()
 
@@ -121,23 +133,54 @@ class MirroringService : Service() {
         @Suppress("DEPRECATION")
         windowManager.defaultDisplay.getRealMetrics(metrics)
 
-        imageReader = ImageReader.newInstance(
-            metrics.widthPixels,
-            metrics.heightPixels,
-            PixelFormat.RGBA_8888,
-            2
-        )
+        val width = metrics.widthPixels and -2
+        val height = metrics.heightPixels and -2
+
+        require(width > 0 && height > 0) {
+            "Invalid screen dimensions"
+        }
+
+        muxer = MpegTsMuxer()
+
+        streamServer = StreamServer(8080).also {
+            it.start()
+        }
+
+        val activeMuxer = muxer!!
+        val activeServer = streamServer!!
+
+        encoder = VideoEncoder(
+            width,
+            height
+        ) { data, flags, presentationTimeUs ->
+
+            val transportData = activeMuxer.mux(
+                data,
+                flags,
+                presentationTimeUs
+            )
+
+            if (transportData.isNotEmpty()) {
+                activeServer.send(transportData)
+            }
+        }
+
+        val encoderSurface = encoder!!.start()
 
         virtualDisplay = projection?.createVirtualDisplay(
             "MirrorTVScreen",
-            metrics.widthPixels,
-            metrics.heightPixels,
+            width,
+            height,
             metrics.densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader?.surface,
+            encoderSurface,
             null,
             null
         )
+
+        check(virtualDisplay != null) {
+            "Could not create virtual display"
+        }
     }
 
     private fun createNotificationChannel() {
@@ -158,7 +201,7 @@ class MirroringService : Service() {
         return if (Build.VERSION.SDK_INT >= 26) {
             Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("Mirror TV")
-                .setContentText("التقاط شاشة الهاتف")
+                .setContentText("تشغيل محرك بث الشاشة")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .setOngoing(true)
                 .build()
@@ -166,36 +209,53 @@ class MirroringService : Service() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
                 .setContentTitle("Mirror TV")
-                .setContentText("التقاط شاشة الهاتف")
+                .setContentText("تشغيل محرك بث الشاشة")
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .build()
         }
     }
 
     private fun stopMirroring() {
-        virtualDisplay?.release()
-        virtualDisplay = null
+        if (stopping) return
+        stopping = true
 
-        imageReader?.close()
-        imageReader = null
-
-        projection?.stop()
-        projection = null
+        releaseResources()
 
         stopForeground(true)
         stopSelf()
     }
 
-    override fun onDestroy() {
-        virtualDisplay?.release()
+    private fun releaseResources() {
+        try {
+            virtualDisplay?.release()
+        } catch (_: Exception) {
+        }
         virtualDisplay = null
 
-        imageReader?.close()
-        imageReader = null
+        try {
+            encoder?.close()
+        } catch (_: Exception) {
+        }
+        encoder = null
 
-        projection?.stop()
+        try {
+            streamServer?.close()
+        } catch (_: Exception) {
+        }
+        streamServer = null
+
+        muxer?.reset()
+        muxer = null
+
+        try {
+            projection?.stop()
+        } catch (_: Exception) {
+        }
         projection = null
+    }
 
+    override fun onDestroy() {
+        releaseResources()
         super.onDestroy()
     }
 
