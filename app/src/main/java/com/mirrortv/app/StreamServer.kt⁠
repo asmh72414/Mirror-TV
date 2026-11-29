@@ -1,10 +1,12 @@
 
 package com.mirrortv.app
 
+import java.io.BufferedReader
 import java.io.Closeable
-import java.io.OutputStream
+import java.io.InputStreamReader
 import java.net.ServerSocket
 import java.net.Socket
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 
 class StreamServer(
@@ -12,26 +14,29 @@ class StreamServer(
 ) : Closeable {
 
     private val running = AtomicBoolean(false)
-    private var serverSocket: ServerSocket? = null
-    private var client: Socket? = null
-    private var output: OutputStream? = null
 
-    @Synchronized
+    @Volatile
+    private var serverSocket: ServerSocket? = null
+
+    @Volatile
+    private var client: Socket? = null
+
+    private val lock = Any()
+
     fun start() {
         if (!running.compareAndSet(false, true)) return
 
         Thread {
             try {
-                serverSocket = ServerSocket(port)
+                val server = ServerSocket(port)
+                serverSocket = server
 
                 while (running.get()) {
-                    val socket = serverSocket!!.accept()
+                    val socket = server.accept()
 
-                    synchronized(this) {
-                        client?.close()
-                        client = socket
-                        output = socket.getOutputStream()
-                    }
+                    Thread {
+                        handleClient(socket)
+                    }.start()
                 }
             } catch (_: Exception) {
                 close()
@@ -39,27 +44,100 @@ class StreamServer(
         }.start()
     }
 
-    @Synchronized
-    fun send(data: ByteArray) {
-        if (!running.get()) return
-
+    private fun handleClient(socket: Socket) {
         try {
-            output?.write(data)
-            output?.flush()
+            socket.soTimeout = 10000
+
+            val reader = BufferedReader(
+                InputStreamReader(
+                    socket.getInputStream(),
+                    StandardCharsets.US_ASCII
+                )
+            )
+
+            val requestLine = reader.readLine() ?: return
+
+            if (!requestLine.startsWith("GET ")) {
+                socket.close()
+                return
+            }
+
+            while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+            }
+
+            val header =
+                "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: video/mp2t\r\n" +
+                "Connection: close\r\n" +
+                "Cache-Control: no-cache\r\n" +
+                "Access-Control-Allow-Origin: *\r\n" +
+                "\r\n"
+
+            socket.getOutputStream().apply {
+                write(header.toByteArray(StandardCharsets.US_ASCII))
+                flush()
+            }
+
+            synchronized(lock) {
+                client?.close()
+                client = socket
+            }
+
+            while (
+                running.get() &&
+                !socket.isClosed &&
+                socket.isConnected
+            ) {
+                Thread.sleep(500)
+            }
+
         } catch (_: Exception) {
-            client?.close()
-            client = null
-            output = null
+        } finally {
+            synchronized(lock) {
+                if (client === socket) {
+                    client = null
+                }
+            }
+
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
         }
     }
 
-    @Synchronized
+    fun send(data: ByteArray) {
+        if (!running.get() || data.isEmpty()) return
+
+        synchronized(lock) {
+            try {
+                client?.getOutputStream()?.apply {
+                    write(data)
+                    flush()
+                }
+            } catch (_: Exception) {
+                try {
+                    client?.close()
+                } catch (_: Exception) {
+                }
+
+                client = null
+            }
+        }
+    }
+
     override fun close() {
         running.set(false)
 
-        try {
-            client?.close()
-        } catch (_: Exception) {
+        synchronized(lock) {
+            try {
+                client?.close()
+            } catch (_: Exception) {
+            }
+
+            client = null
         }
 
         try {
@@ -67,8 +145,6 @@ class StreamServer(
         } catch (_: Exception) {
         }
 
-        client = null
-        output = null
         serverSocket = null
     }
 }
