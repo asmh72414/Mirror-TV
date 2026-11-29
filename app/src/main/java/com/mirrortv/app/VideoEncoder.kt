@@ -1,17 +1,16 @@
-
 package com.mirrortv.app
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.view.Surface
 import java.io.Closeable
-import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 class VideoEncoder(
     private val width: Int,
     private val height: Int,
-    private val onEncodedData: (ByteArray, Int) -> Unit
+    private val onEncodedData: (ByteArray, Int, Long) -> Unit
 ) : Closeable {
 
     private var codec: MediaCodec? = null
@@ -39,28 +38,23 @@ class VideoEncoder(
         ).apply {
             setInteger(
                 MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfoValue.COLOR_FORMAT_SURFACE
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
             )
-
             setInteger(
                 MediaFormat.KEY_BIT_RATE,
                 calculateBitRate()
             )
-
             setInteger(
                 MediaFormat.KEY_FRAME_RATE,
                 FRAME_RATE
             )
-
             setInteger(
                 MediaFormat.KEY_I_FRAME_INTERVAL,
                 I_FRAME_INTERVAL
             )
         }
 
-        val encoder = MediaCodec.createEncoderByType(
-            MIME_TYPE
-        )
+        val encoder = MediaCodec.createEncoderByType(MIME_TYPE)
 
         try {
             encoder.configure(
@@ -71,10 +65,8 @@ class VideoEncoder(
             )
 
             inputSurface = encoder.createInputSurface()
-
             encoder.start()
             codec = encoder
-
             running.set(true)
 
             drainThread = Thread {
@@ -118,67 +110,61 @@ class VideoEncoder(
 
         while (running.get()) {
             try {
-                when (
-                    val index = encoder.dequeueOutputBuffer(
-                        info,
-                        10_000
-                    )
-                ) {
-                    MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        // Wait for the next encoded frame.
+                val index = encoder.dequeueOutputBuffer(info, 10_000)
+
+                when {
+                    index == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        continue
                     }
 
-                    MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val outputFormat =
-                            encoder.outputFormat
+                    index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outputFormat = encoder.outputFormat
 
                         sendCodecConfiguration(
-                            outputFormat.getByteBuffer("csd-0")
+                            outputFormat.getByteBuffer("csd-0"),
+                            info.presentationTimeUs
                         )
 
                         sendCodecConfiguration(
-                            outputFormat.getByteBuffer("csd-1")
+                            outputFormat.getByteBuffer("csd-1"),
+                            info.presentationTimeUs
                         )
                     }
 
-                    else -> {
-                        if (index >= 0) {
-                            val buffer =
-                                encoder.getOutputBuffer(index)
+                    index >= 0 -> {
+                        try {
+                            val buffer = encoder.getOutputBuffer(index)
 
                             if (buffer != null && info.size > 0) {
                                 val data = ByteArray(info.size)
-
                                 val duplicate = buffer.duplicate()
-                                duplicate.position(info.offset)
-                                duplicate.limit(
-                                    info.offset + info.size
-                                )
 
+                                duplicate.position(info.offset)
+                                duplicate.limit(info.offset + info.size)
                                 duplicate.get(data)
 
                                 onEncodedData(
                                     data,
-                                    info.flags
+                                    info.flags,
+                                    info.presentationTimeUs
                                 )
                             }
-
-                            encoder.releaseOutputBuffer(
-                                index,
-                                false
-                            )
+                        } finally {
+                            encoder.releaseOutputBuffer(index, false)
                         }
                     }
                 }
+
             } catch (_: Exception) {
-                if (running.get()) {
-                    running.set(false)
-                }
+                running.set(false)
             }
         }
     }
 
-    private fun sendCodecConfiguration(buffer: ByteBuffer?) {
+    private fun sendCodecConfiguration(
+        buffer: java.nio.ByteBuffer?,
+        presentationTimeUs: Long
+    ) {
         if (buffer == null) return
 
         val duplicate = buffer.duplicate()
@@ -189,7 +175,8 @@ class VideoEncoder(
         if (data.isNotEmpty()) {
             onEncodedData(
                 data,
-                MediaCodec.BUFFER_FLAG_CODEC_CONFIG
+                MediaCodec.BUFFER_FLAG_CODEC_CONFIG,
+                presentationTimeUs
             )
         }
     }
@@ -225,8 +212,4 @@ class VideoEncoder(
 
         codec = null
     }
-}
-
-private object MediaCodecInfoValue {
-    const val COLOR_FORMAT_SURFACE = 0x7F000789
 }
