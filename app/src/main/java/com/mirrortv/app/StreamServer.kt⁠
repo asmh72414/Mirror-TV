@@ -1,12 +1,10 @@
+
 package com.mirrortv.app
 
-import java.io.BufferedReader
 import java.io.Closeable
-import java.io.InputStreamReader
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 class StreamServer(
@@ -14,7 +12,6 @@ class StreamServer(
 ) : Closeable {
 
     private val running = AtomicBoolean(false)
-    private val clients = LinkedBlockingQueue<Socket>(1)
 
     @Volatile
     private var serverSocket: ServerSocket? = null
@@ -30,7 +27,7 @@ class StreamServer(
     fun start() {
         if (!running.compareAndSet(false, true)) return
 
-        Thread {
+        Thread({
             try {
                 val server = ServerSocket(port)
                 serverSocket = server
@@ -38,50 +35,58 @@ class StreamServer(
                 while (running.get()) {
                     val socket = server.accept()
 
-                    Thread {
+                    Thread({
                         handleClient(socket)
-                    }.start()
+                    }, "MirrorTV-HTTP-Client").start()
                 }
             } catch (_: Exception) {
                 if (running.get()) close()
             }
-        }.apply {
-            name = "MirrorTV-HTTP-Server"
-            start()
-        }
+        }, "MirrorTV-HTTP-Server").start()
     }
 
     private fun handleClient(socket: Socket) {
         try {
             socket.soTimeout = 10000
 
-            val reader = BufferedReader(
-                InputStreamReader(
-                    socket.getInputStream(),
-                    StandardCharsets.US_ASCII
-                )
-            )
+            val input = socket.getInputStream()
+            val request = StringBuilder()
+            var previous = -1
+            var current: Int
 
-            val requestLine = reader.readLine() ?: return
+            while (true) {
+                current = input.read()
+                if (current == -1) return
 
-            if (!requestLine.startsWith("GET /live.ts ")) {
+                request.append(current.toChar())
+
+                if (previous == '\r'.code && current == '\n'.code) {
+                    val text = request.toString()
+                    if (text == "\r\n") break
+                }
+
+                previous = current
+
+                if (request.length > 8192) return
+            }
+
+            val requestLine = request.toString().lineSequence().firstOrNull() ?: return
+
+            if (!requestLine.startsWith("GET /live.ts")) {
+                val error = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                 socket.getOutputStream().write(
-                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
-                        .toByteArray(StandardCharsets.US_ASCII)
+                    error.toByteArray(StandardCharsets.US_ASCII)
                 )
                 return
             }
 
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) break
-            }
+            socket.soTimeout = 0
 
             val response =
                 "HTTP/1.1 200 OK\r\n" +
                 "Content-Type: video/mp2t\r\n" +
                 "Cache-Control: no-cache, no-store\r\n" +
-                "Connection: close\r\n" +
+                "Connection: keep-alive\r\n" +
                 "Access-Control-Allow-Origin: *\r\n" +
                 "\r\n"
 
@@ -95,11 +100,7 @@ class StreamServer(
                 clientOutput = output
             }
 
-            while (
-                running.get() &&
-                !socket.isClosed &&
-                socket.isConnected
-            ) {
+            while (running.get() && !socket.isClosed && socket.isConnected) {
                 Thread.sleep(500)
             }
 
