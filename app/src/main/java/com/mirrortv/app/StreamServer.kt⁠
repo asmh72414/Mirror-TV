@@ -1,4 +1,3 @@
-
 package com.mirrortv.app
 
 import java.io.BufferedReader
@@ -7,6 +6,7 @@ import java.io.InputStreamReader
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 class StreamServer(
@@ -14,12 +14,16 @@ class StreamServer(
 ) : Closeable {
 
     private val running = AtomicBoolean(false)
+    private val clients = LinkedBlockingQueue<Socket>(1)
 
     @Volatile
     private var serverSocket: ServerSocket? = null
 
     @Volatile
-    private var client: Socket? = null
+    private var activeClient: Socket? = null
+
+    @Volatile
+    private var clientOutput: java.io.OutputStream? = null
 
     private val lock = Any()
 
@@ -39,9 +43,12 @@ class StreamServer(
                     }.start()
                 }
             } catch (_: Exception) {
-                close()
+                if (running.get()) close()
             }
-        }.start()
+        }.apply {
+            name = "MirrorTV-HTTP-Server"
+            start()
+        }
     }
 
     private fun handleClient(socket: Socket) {
@@ -57,8 +64,11 @@ class StreamServer(
 
             val requestLine = reader.readLine() ?: return
 
-            if (!requestLine.startsWith("GET ")) {
-                socket.close()
+            if (!requestLine.startsWith("GET /live.ts ")) {
+                socket.getOutputStream().write(
+                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        .toByteArray(StandardCharsets.US_ASCII)
+                )
                 return
             }
 
@@ -67,22 +77,22 @@ class StreamServer(
                 if (line.isEmpty()) break
             }
 
-            val header =
+            val response =
                 "HTTP/1.1 200 OK\r\n" +
                 "Content-Type: video/mp2t\r\n" +
+                "Cache-Control: no-cache, no-store\r\n" +
                 "Connection: close\r\n" +
-                "Cache-Control: no-cache\r\n" +
                 "Access-Control-Allow-Origin: *\r\n" +
                 "\r\n"
 
-            socket.getOutputStream().apply {
-                write(header.toByteArray(StandardCharsets.US_ASCII))
-                flush()
-            }
+            val output = socket.getOutputStream()
+            output.write(response.toByteArray(StandardCharsets.US_ASCII))
+            output.flush()
 
             synchronized(lock) {
-                client?.close()
-                client = socket
+                activeClient?.close()
+                activeClient = socket
+                clientOutput = output
             }
 
             while (
@@ -96,8 +106,9 @@ class StreamServer(
         } catch (_: Exception) {
         } finally {
             synchronized(lock) {
-                if (client === socket) {
-                    client = null
+                if (activeClient === socket) {
+                    activeClient = null
+                    clientOutput = null
                 }
             }
 
@@ -113,17 +124,16 @@ class StreamServer(
 
         synchronized(lock) {
             try {
-                client?.getOutputStream()?.apply {
-                    write(data)
-                    flush()
-                }
+                clientOutput?.write(data)
+                clientOutput?.flush()
             } catch (_: Exception) {
                 try {
-                    client?.close()
+                    activeClient?.close()
                 } catch (_: Exception) {
                 }
 
-                client = null
+                activeClient = null
+                clientOutput = null
             }
         }
     }
@@ -133,11 +143,12 @@ class StreamServer(
 
         synchronized(lock) {
             try {
-                client?.close()
+                activeClient?.close()
             } catch (_: Exception) {
             }
 
-            client = null
+            activeClient = null
+            clientOutput = null
         }
 
         try {
