@@ -1,3 +1,4 @@
+
 package com.mirrortv.app
 
 import android.app.Notification
@@ -14,7 +15,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.WindowManager
+import android.widget.Toast
 
 class MirroringService : Service() {
 
@@ -26,6 +29,7 @@ class MirroringService : Service() {
 
         private const val CHANNEL_ID = "mirror_tv_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val TAG = "MirrorTV"
     }
 
     private var projection: MediaProjection? = null
@@ -74,6 +78,7 @@ class MirroringService : Service() {
         }
 
         if (resultCode != -1 || resultData == null) {
+            showError("بيانات مشاركة الشاشة غير صالحة")
             stopMirroring()
             return START_NOT_STICKY
         }
@@ -99,11 +104,23 @@ class MirroringService : Service() {
 
             startScreenCapture()
 
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            Log.e(TAG, "فشل تشغيل عكس الشاشة", error)
+            showError("فشل التشغيل: ${error.message}")
             stopMirroring()
         }
 
         return START_NOT_STICKY
+    }
+
+    private fun showError(message: String) {
+        Handler(mainLooper).post {
+            Toast.makeText(
+                applicationContext,
+                message,
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     private fun startForegroundServiceNotification() {
@@ -137,7 +154,7 @@ class MirroringService : Service() {
         val height = metrics.heightPixels and -2
 
         require(width > 0 && height > 0) {
-            "Invalid screen dimensions"
+            "أبعاد الشاشة غير صالحة"
         }
 
         muxer = MpegTsMuxer()
@@ -179,7 +196,7 @@ class MirroringService : Service() {
         )
 
         check(virtualDisplay != null) {
-            "Could not create virtual display"
+            "تعذر إنشاء شاشة الالتقاط"
         }
     }
 
